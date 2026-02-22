@@ -1,0 +1,228 @@
+name: CI
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+    
+    - name: Download ngrok
+      id: download-ngrok
+      shell: pwsh
+      run: |
+        try {
+          $ngrokUrl = "https://bin.equinox.io/c/4VmDzA7iaHb/ngrok-stable-windows-amd64.zip"
+          $outputPath = "$env:RUNNER_TEMP\ngrok.zip"
+          
+          Write-Host "Downloading ngrok from $ngrokUrl..."
+          Invoke-WebRequest -Uri $ngrokUrl -OutFile $outputPath -MaximumRetryCount 3 -RetryIntervalSec 5
+          
+          if (Test-Path $outputPath) {
+            $fileSize = (Get-Item $outputPath).Length
+            Write-Host "Downloaded ngrok successfully. File size: $fileSize bytes"
+          } else {
+            throw "Downloaded file not found at $outputPath"
+          }
+        }
+        catch {
+          Write-Error "Failed to download ngrok: $_"
+          exit 1
+        }
+    
+    - name: Extract ngrok
+      id: extract-ngrok
+      shell: pwsh
+      run: |
+        try {
+          $zipPath = "$env:RUNNER_TEMP\ngrok.zip"
+          $extractPath = "$env:RUNNER_WORKSPACE\ngrok"
+          
+          Write-Host "Extracting ngrok to $extractPath..."
+          
+          if (Test-Path $extractPath) {
+            Write-Host "Removing existing ngrok directory..."
+            Remove-Item -Path $extractPath -Recurse -Force
+          }
+          
+          Expand-Archive -Path $zipPath -DestinationPath $extractPath -Force
+          
+          $ngrokExe = Join-Path $extractPath "ngrok.exe"
+          if (Test-Path $ngrokExe) {
+            Write-Host "ngrok extracted successfully."
+          } else {
+            throw "ngrok.exe not found after extraction"
+          }
+        }
+        catch {
+          Write-Error "Failed to extract ngrok: $_"
+          exit 1
+        }
+    
+    - name: Authenticate with ngrok
+      id: ngrok-auth
+      shell: pwsh
+      run: |
+        try {
+          $ngrokExe = "$env:RUNNER_WORKSPACE\ngrok\ngrok.exe"
+          
+          if (-not (Test-Path $ngrokExe)) {
+            throw "ngrok.exe not found at $ngrokExe"
+          }
+          
+          Write-Host "Authenticating with ngrok..."
+          & $ngrokExe authtoken $Env:NGROK_AUTH_TOKEN
+          
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "ngrok authentication successful."
+          } else {
+            throw "ngrok authentication failed with exit code $LASTEXITCODE"
+          }
+        }
+        catch {
+          Write-Error "Failed to authenticate with ngrok: $_"
+          exit 1
+        }
+      env:
+        NGROK_AUTH_TOKEN: ${{ secrets.NGROK_AUTH_TOKEN }}
+    
+    - name: Configure Remote Desktop
+      id: configure-rdp
+      shell: pwsh
+      run: |
+        try {
+          Write-Host "Configuring Remote Desktop settings..."
+          
+          # Disable Terminal Server connections restriction
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+            -Name "fDenyTSConnections" -Value 0 -ErrorAction Stop
+          Write-Host "Terminal Server connections enabled."
+          
+          # Enable Remote Desktop firewall rules
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop" -ErrorAction Stop
+          Write-Host "Remote Desktop firewall rules enabled."
+          
+          # Enable secure RDP authentication
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name "UserAuthentication" -Value 1 -ErrorAction Stop
+          Write-Host "Secure RDP authentication enabled."
+          
+          # Set password for runneradmin user
+          $securePassword = ConvertTo-SecureString $Env:RDP_PASSWORD -AsPlainText -Force
+          Set-LocalUser -Name "runneradmin" -Password $securePassword -ErrorAction Stop
+          Write-Host "runneradmin password set successfully."
+          
+          # Verify RDP is enabled
+          $rdpStatus = Get-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+            -Name "fDenyTSConnections" -ErrorAction Stop
+          
+          if ($rdpStatus.fDenyTSConnections -eq 0) {
+            Write-Host "Remote Desktop is successfully configured and enabled."
+          } else {
+            throw "Remote Desktop configuration verification failed"
+          }
+        }
+        catch {
+          Write-Error "Failed to configure Remote Desktop: $_"
+          exit 1
+        }
+      env:
+        RDP_PASSWORD: ${{ secrets.RDP_PASSWORD || 'P@ssw0rd!' }}
+    
+    - name: Start ngrok tunnel
+      id: ngrok-tunnel
+      shell: pwsh
+      run: |
+        try {
+          $ngrokExe = "$env:RUNNER_WORKSPACE\ngrok\ngrok.exe"
+          
+          if (-not (Test-Path $ngrokExe)) {
+            throw "ngrok.exe not found at $ngrokExe"
+          }
+          
+          Write-Host "Starting ngrok tunnel to port 3389..."
+          Write-Host "Note: This step will keep running. The tunnel URL will be captured below."
+          
+          # Start ngrok in background and capture output
+          $process = Start-Process -FilePath $ngrokExe -ArgumentList "tcp 3389" -PassThru -NoNewWindow
+          
+          # Wait for ngrok to initialize and create tunnel
+          Start-Sleep -Seconds 5
+          
+          # Check if process is running
+          if ($process.HasExited) {
+            throw "ngrok process exited unexpectedly"
+          }
+          
+          Write-Host "ngrok tunnel started successfully. Process ID: $($process.Id)"
+          
+          # Note: In GitHub Actions, we cannot easily capture the ngrok URL from the process
+          # The URL will be available in the action logs
+          Write-Host "Tunnel established. Check the logs above for the ngrok forwarding URL."
+          Write-Host "Example format: tcp://0.tcp.ngrok.io:12345 -> 127.0.0.1:3389"
+          
+        }
+        catch {
+          Write-Error "Failed to start ngrok tunnel: $_"
+          exit 1
+        }
+    
+    - name: Verify tunnel status
+      id: verify-tunnel
+      shell: pwsh
+      run: |
+        try {
+          Write-Host "Verifying tunnel status..."
+          
+          # Check if ngrok process is running
+          $ngrokProcess = Get-Process -Name "ngrok" -ErrorAction SilentlyContinue
+          
+          if ($ngrokProcess) {
+            Write-Host "ngrok process is running. Process ID: $($ngrokProcess.Id)"
+            Write-Host "Tunnel verification: SUCCESS"
+          } else {
+            Write-Warning "ngrok process not found. Tunnel may have failed to start."
+          }
+          
+          # Display network connections on port 3389
+          Write-Host ""
+          Write-Host "Checking RDP listener status..."
+          $rdpConnections = netstat -an | Select-String ":3389"
+          if ($rdpConnections) {
+            Write-Host "RDP port 3389 is listening:"
+            $rdpConnections | ForEach-Object { Write-Host "  $_" }
+          } else {
+            Write-Warning "No connections found on port 3389"
+          }
+          
+        }
+        catch {
+          Write-Warning "Tunnel verification encountered an issue: $_"
+          Write-Host "Continuing anyway as the tunnel may still be establishing..."
+        }
+    
+    - name: Cleanup temporary files
+      if: always()
+      shell: pwsh
+      run: |
+        try {
+          Write-Host "Performing cleanup..."
+          
+          # Remove downloaded ngrok zip
+          $zipPath = "$env:RUNNER_TEMP\ngrok.zip"
+          if (Test-Path $zipPath) {
+            Remove-Item -Path $zipPath -Force
+            Write-Host "Removed ngrok.zip from temp directory"
+          }
+          
+          Write-Host "Cleanup completed."
+        }
+        catch {
+          Write-Warning "Cleanup failed: $_"
+        }
